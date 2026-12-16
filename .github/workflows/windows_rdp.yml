@@ -1,0 +1,65 @@
+name: High-Speed Windows RDP (Tailscale)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tailscale_key:
+        description: 'Tailscale Auth Key (tskey-auth-...)'
+        required: true
+        type: string
+      rdp_password:
+        description: 'Password for runneradmin'
+        required: true
+        type: string
+
+jobs:
+  rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Enable RDP & Configure User
+        shell: powershell
+        env:
+          RDP_PASS: ${{ github.event.inputs.rdp_password }}
+        run: |
+          Write-Host "::add-mask::$env:RDP_PASS"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Set-Service -Name 'TermService' -StartupType Automatic
+          Start-Service -Name 'TermService'
+          $pw = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+          Set-LocalUser -Name 'runneradmin' -Password $pw
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'runneradmin' -ErrorAction SilentlyContinue
+          Write-Host "RDP enabled and runneradmin password configured."
+
+      - name: Install & Connect Tailscale
+        shell: powershell
+        env:
+          TS_KEY: ${{ github.event.inputs.tailscale_key }}
+        run: |
+          Write-Host "::add-mask::$env:TS_KEY"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile "$env:TEMP\tailscale-setup.exe"
+          Start-Process -FilePath "$env:TEMP\tailscale-setup.exe" -ArgumentList "/quiet" -Wait
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          for ($i = 0; $i -lt 30; $i++) {
+            $svc = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+            if ((Test-Path $ts) -and $svc -and ($svc.Status -eq 'Running')) { break }
+            Start-Sleep -Seconds 2
+          }
+          & $ts up --authkey="$env:TS_KEY" --unattended --hostname="gh-rdp-$env:GITHUB_RUN_NUMBER"
+          Start-Sleep -Seconds 5
+          $tsIp = (& $ts ip -4 | Select-Object -First 1).Trim()
+          Write-Host "========================================="
+          Write-Host "RDP IP Address : $tsIp"
+          Write-Host "RDP Username   : runneradmin"
+          Write-Host "========================================="
+
+      - name: Keep-Alive Runner (Up to 6 Hours)
+        shell: powershell
+        run: |
+          $totalMinutes = 350
+          for ($m = 5; $m -le $totalMinutes; $m += 5) {
+            Start-Sleep -Seconds 300
+            Write-Host "RDP session active: $m / $totalMinutes minutes elapsed"
+          }
